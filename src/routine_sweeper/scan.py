@@ -22,7 +22,7 @@ import json
 import os
 import re
 
-SCHEDULED_TASK_RE = re.compile(r'^<scheduled-task\s+name="([^"]+)"')
+SCHEDULED_TASK_RE = re.compile(r"^<scheduled-task\b(?=[^>]*\bname\s*=\s*(['\"])([^'\"]+)\1)[^>]*>")
 
 # Prefixes of user message text that are harness-injected, not human-typed.
 _INJECTED_PREFIXES = (
@@ -30,6 +30,9 @@ _INJECTED_PREFIXES = (
     "<system-reminder>",
     "<task-notification>",
     "<local-command-",
+    "[Request interrupted",
+    "This session is being continued",
+    "Base directory for this skill:",
 )
 
 
@@ -44,7 +47,7 @@ def _user_texts(path):
     kickoff_text = None
     human_replies = 0
     try:
-        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+        with open(path, "r", encoding="utf-8-sig", errors="replace") as fh:
             for line in fh:
                 if '"type"' not in line or '"user"' not in line:
                     # fast path: assistant/tool/summary lines skipped
@@ -60,9 +63,14 @@ def _user_texts(path):
                     continue
                 if rec.get("isMeta") or rec.get("toolUseResult"):
                     continue
-                content = rec.get("message", {}).get("content")
+                message = rec.get("message")
+                if not isinstance(message, dict):
+                    continue
+                content = message.get("content")
                 if kickoff_text is None:
-                    kickoff_text = _blocks_to_text(content)
+                    text = _blocks_to_text(content)
+                    if text.strip() or _has_human_block(content):
+                        kickoff_text = text
                 elif _is_human_reply(content):
                     human_replies += 1
     except OSError:
@@ -70,26 +78,18 @@ def _user_texts(path):
     return kickoff_text, human_replies
 
 
+def _has_human_block(content):
+    return isinstance(content, list) and any(
+        isinstance(block, dict) and isinstance(block.get("type"), str)
+        and block["type"] not in ("text", "tool_result")
+        for block in content)
+
+
 def _is_human_reply(content):
-    """True when a user message looks like something a person actually typed."""
-    if isinstance(content, list):
-        parts = []
-        for block in content:
-            if isinstance(block, dict) and block.get("type") == "text":
-                parts.append(block.get("text", ""))
-        text = "".join(parts)
-    elif isinstance(content, str):
-        text = content
-    else:
-        return False
-    text = text.strip()
-    if not text:
-        return False
-    if text.startswith(_INJECTED_PREFIXES):
-        return False
-    if text.startswith("<command-name>"):  # typed slash commands count
-        text = text  # a person typed a slash command -> human reply
-    return True
+    text = _blocks_to_text(content).strip()
+    if _has_human_block(content):
+        return True
+    return bool(text) and not text.startswith(_INJECTED_PREFIXES)
 
 
 class Session:
@@ -114,7 +114,7 @@ class Session:
         kickoff_text, human_replies = _user_texts(self.path)
         m = SCHEDULED_TASK_RE.match((kickoff_text or "").strip())
         if m:
-            self.routine_name = m.group(1)
+            self.routine_name = m.group(2)
         # A run is "engaged" when a person typed something after the kickoff.
         self.human_replies = human_replies
 
@@ -132,6 +132,7 @@ def _blocks_to_text(content):
         return "".join(
             b.get("text", "") for b in content
             if isinstance(b, dict) and b.get("type") == "text"
+            and isinstance(b.get("text"), str)
         )
     return content if isinstance(content, str) else ""
 
@@ -158,15 +159,28 @@ def read_registry(claude_dir):
                 rec = json.load(fh)
         except (OSError, json.JSONDecodeError):
             continue
+        if not isinstance(rec, dict):
+            continue
         sid = rec.get("sessionId")
-        if not sid:
+        if not isinstance(sid, str) or not sid:
             continue
         pid = rec.get("pid")
-        entries[sid] = {
-            "path": path,
-            "record": rec,
-            "alive": pid is None or _pid_alive(pid),
-        }
+        valid = (isinstance(pid, int) and not isinstance(pid, bool) and pid > 0)
+        if isinstance(pid, str) and pid.isdecimal():
+            pid = int(pid)
+            valid = pid > 0
+        alive = not valid or _pid_alive(pid)
+        if sid in entries:
+            info = entries[sid]
+            info["paths"].append(path)
+            info["desktop_alive"] = info["desktop_alive"] or (alive and rec.get("entrypoint") == "claude-desktop")
+            if alive and not info["alive"]:
+                info.update(path=path, record=rec, alive=True)
+        else:
+            entries[sid] = {"path": path, "paths": [path],
+                            "record": rec, "alive": alive,
+                            "desktop_alive": alive and rec.get("entrypoint") == "claude-desktop"}
+
     return entries
 
 
@@ -183,10 +197,11 @@ def live_sessions(claude_dir):
 
 
 def _pid_alive(pid):
-    try:
-        pid = int(pid)
-    except (TypeError, ValueError):
+    if isinstance(pid, bool) or not isinstance(pid, (int, str)):
         return False
+    if isinstance(pid, str) and not pid.isdecimal():
+        return False
+    pid = int(pid)
     if pid <= 0:
         return False
     # /proc check first (Linux); fall back to os.kill signal 0.
@@ -194,7 +209,9 @@ def _pid_alive(pid):
         return True
     try:
         os.kill(pid, 0)
-    except OSError:
+    except PermissionError:
+        return True
+    except (OSError, OverflowError):
         return False
     except ValueError:
         return False
@@ -233,6 +250,6 @@ def app_running(claude_dir):
     disk on next launch).
     """
     for sid, info in live_sessions(claude_dir).items():
-        if info["record"].get("entrypoint") == "claude-desktop":
+        if info.get("desktop_alive", info["record"].get("entrypoint") == "claude-desktop"):
             return True
     return False
