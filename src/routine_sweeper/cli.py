@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import math
 import os
 import sys
 import time
@@ -23,10 +24,20 @@ def parse_older_than(value):
     except ValueError:
         raise argparse.ArgumentTypeError(
             "expected a number of days, e.g. 7 or 7d")
-    if days < 0:
+    if not math.isfinite(days) or days < 0:
         raise argparse.ArgumentTypeError("must be non-negative")
     return days
 
+
+
+def nonnegative_int(value):
+    try:
+        number = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("expected a non-negative integer")
+    if number < 0:
+        raise argparse.ArgumentTypeError("expected a non-negative integer")
+    return number
 
 def fmt_age(mtime, now):
     secs = max(0, now - mtime)
@@ -79,14 +90,14 @@ def build_parser():
 
 
 def _policy_args(parser):
-    parser.add_argument("--keep", type=int, default=None,
+    parser.add_argument("--keep", type=nonnegative_int, default=None,
                         help="newest runs kept per routine (default: 10)")
     parser.add_argument("--older-than", type=parse_older_than, default=None,
                         metavar="DAYS",
                         help="only delete runs older than this, e.g. 7 or 7d")
     parser.add_argument("--include-engaged", action="store_true", default=None,
                         help="also delete runs a human replied in")
-    parser.add_argument("--live-window-minutes", type=int, default=None,
+    parser.add_argument("--live-window-minutes", type=parse_older_than, default=None,
                         help="runs active this recently are never touched "
                              "(default: 15)")
     parser.add_argument("--whitelist", action="append", default=None,
@@ -159,17 +170,26 @@ def cmd_sweep(args, claude_dir, policy):
     candidates, protected = sweep.plan(claude_dir, **policy)
     now = time.time()
     if args.json:
-        print(json.dumps({
+        result = {
             "claude_dir": claude_dir,
-            "dry_run": not args.yes,
+            "dry_run": not args.yes or args.dry_run,
             "sweep": [_row(s, now) for s, _b, _r in candidates],
-            "protected": [
-                dict(_row(s, now), bucket=b, reason=r)
-                for s, b, r in protected],
-        }, indent=2))
-        if args.yes and not args.dry_run:
-            return _do_sweep(args, claude_dir, candidates)
-        return 0
+            "protected": [dict(_row(s, now), bucket=b, reason=r)
+                          for s, b, r in protected],
+        }
+        code = 0
+        if not result["dry_run"] and candidates:
+            if scan.app_running(claude_dir) and not args.force:
+                result["error"] = "refusing: the Claude desktop app appears to be running"
+                code = 3
+            else:
+                report = sweep.apply(claude_dir, candidates)
+                result.update(report)
+                code = 1 if report["errors"] else 0
+        else:
+            result.update(deleted={}, skipped=[], errors=[])
+        print(json.dumps(result, indent=2))
+        return code
 
     print("plan: %d routine run(s) to delete, %d protected"
           % (len(candidates), len(protected)))
@@ -202,14 +222,19 @@ def _do_sweep(args, claude_dir, candidates):
         return 3
     report = sweep.apply(claude_dir, candidates)
     total = 0
-    for sid, removed in report.items():
+    for sid, removed in report["deleted"].items():
         print("deleted %s (%d path%s)" % (
             sid, len(removed), "" if len(removed) == 1 else "s"))
         for path in removed:
             print("    - %s" % path)
         total += len(removed)
-    print("done: %d session(s), %d path(s) removed." % (len(report), total))
-    return 0
+    for item in report["skipped"]:
+        print("skipped %s (%s): %s" % (item["session_id"], item["path"], item["reason"]))
+    for item in report["errors"]:
+        print("error deleting %s (%s): %s" % (item["session_id"], item["path"], item["error"]), file=sys.stderr)
+    print("done: %d session id(s), %d path(s) removed." % (len(report["deleted"]), total))
+    return 1 if report["errors"] else 0
+
 
 
 def cmd_status(args, claude_dir):
@@ -237,10 +262,17 @@ def cmd_status(args, claude_dir):
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
-    claude_dir = args.claude_dir or default_claude_dir()
+    claude_dir = os.path.expanduser(args.claude_dir or default_claude_dir())
+    if not os.path.isdir(claude_dir):
+        print("error: Claude directory does not exist or is not a directory: %s" % claude_dir, file=sys.stderr)
+        return 2
+    try:
+        cfg = config.load(claude_dir)
+    except ValueError as exc:
+        print("error: %s" % exc, file=sys.stderr)
+        return 2
     if args.command == "status":
         return cmd_status(args, claude_dir)
-    cfg = config.load(claude_dir)
     policy = resolve_policy(args, cfg)
     if policy["keep"] < 0:
         print("error: --keep must be >= 0", file=sys.stderr)
@@ -253,5 +285,18 @@ def main(argv=None):
     return 2
 
 
+def entrypoint():
+    try:
+        result = main()
+        sys.stdout.flush()
+        return result
+    except BrokenPipeError:
+        try:
+            sys.stdout = open(os.devnull, "w")
+        except OSError:
+            pass
+        return 0
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(entrypoint())
