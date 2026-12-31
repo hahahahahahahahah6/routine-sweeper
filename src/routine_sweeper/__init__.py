@@ -7,4 +7,4 @@ prunes the old ones by policy (keep newest N, protect runs a human replied
 in), with a dry-run preview and a whitelist.
 """
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
