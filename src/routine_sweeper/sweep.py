@@ -20,7 +20,7 @@ import os
 import shutil
 import time
 
-from . import scan
+from . import scan, config
 
 # Buckets a candidate run can land in.
 SWEEP = "sweep"                    # will be deleted
@@ -34,7 +34,8 @@ KEEP_YOUNG = "keep-young"          # younger than older_than_days
 
 def whitelisted(session, whitelist):
     for pat in whitelist or []:
-        pat = str(pat)
+        if not pat:
+            continue
         if (fnmatch.fnmatchcase(session.routine_name or "", pat)
                 or fnmatch.fnmatchcase(session.session_id, pat)
                 or session.session_id.startswith(pat)):
@@ -45,10 +46,14 @@ def whitelisted(session, whitelist):
 def plan(claude_dir, keep=10, older_than_days=None, include_engaged=False,
          live_window_minutes=15, whitelist=None, routine=None):
     """Return (candidates, protected) lists of (Session, bucket, reason)."""
+    config.validate({"keep": keep, "older_than_days": older_than_days,
+                     "include_engaged": include_engaged,
+                     "live_window_minutes": live_window_minutes if live_window_minutes is not None else 0,
+                     "whitelist": whitelist if whitelist is not None else []})
     now = time.time()
     live = scan.live_sessions(claude_dir)
-    live_window = live_window_minutes * 60
-    older_than = (older_than_days * 86400) if older_than_days else None
+    live_window = (live_window_minutes or 0) * 60
+    older_than = (older_than_days * 86400) if older_than_days is not None else None
 
     runs = [s for s in scan.iter_sessions(claude_dir) if s.is_routine_run]
     if routine:
@@ -62,11 +67,11 @@ def plan(claude_dir, keep=10, older_than_days=None, include_engaged=False,
     for name, group in by_routine.items():
         group.sort(key=lambda s: s.mtime, reverse=True)
         for s in group[:max(keep, 0)]:
-            survivors.add(s.session_id)
+            survivors.add(s)
 
     candidates, protected = [], []
     for s in runs:
-        if s.session_id in survivors:
+        if s in survivors:
             protected.append((s, KEEP_NEWEST, "inside keep-newest-%d window" % keep))
             continue
         if s.session_id in live:
@@ -97,37 +102,52 @@ def _fmt_days(days):
     return "%dd" % days if float(days).is_integer() else "%s days" % days
 
 
-def delete_session(claude_dir, session, live_registry):
-    """Delete one routine run: transcript, sidecar dir, registry entry.
+class LiveSessionError(Exception):
+    """A session became live before deletion."""
 
-    Returns a list of removed paths (for the report).
-    """
-    removed = []
-    for path in (session.path,):
-        if os.path.isfile(path):
+
+def delete_session(claude_dir, session, live_registry, _removed=None):
+    """Delete a non-live session and return the paths removed."""
+    reg = live_registry.get(session.session_id)
+    if reg and reg.get("alive", True):
+        raise LiveSessionError(session.session_id)
+    removed = _removed if _removed is not None else []
+    if os.path.islink(session.path) or os.path.isfile(session.path):
+        os.remove(session.path)
+        removed.append(session.path)
+    sid = session.session_id
+    if sid not in (".", "..") and sid and not any(
+            sep in sid for sep in (os.sep, os.altsep) if sep):
+        sidecar = os.path.join(os.path.dirname(session.path), sid)
+        if os.path.islink(sidecar):
+            os.remove(sidecar)
+            removed.append(sidecar)
+        elif os.path.isdir(sidecar):
+            shutil.rmtree(sidecar)
+            removed.append(sidecar + "/")
+    if reg:
+        for path in reg.get("paths", [reg["path"]]):
             os.remove(path)
             removed.append(path)
-    sidecar = os.path.join(os.path.dirname(session.path), session.session_id)
-    if os.path.isdir(sidecar):
-        shutil.rmtree(sidecar)
-        removed.append(sidecar + "/")
-    reg = live_registry.get(session.session_id)
-    if reg is None:
-        # stale registry entry (dead process) is also cleaned up
-        reg = scan.read_registry(claude_dir).get(session.session_id)
-    if reg:
-        try:
-            os.remove(reg["path"])
-            removed.append(reg["path"])
-        except OSError:
-            pass
     return removed
 
 
 def apply(claude_dir, candidates):
-    """Delete every candidate; return {session_id: [removed paths]}."""
-    live = scan.live_sessions(claude_dir)
-    report = {}
+    """Return deleted path lists, live skips, and per-session errors."""
+    report = {"deleted": {}, "skipped": [], "errors": []}
     for session, _bucket, _reason in candidates:
-        report[session.session_id] = delete_session(claude_dir, session, live)
+        registry = scan.read_registry(claude_dir)
+        removed = []
+        try:
+            delete_session(claude_dir, session, registry, removed)
+        except LiveSessionError:
+            report["skipped"].append({"session_id": session.session_id,
+                                      "path": session.path, "reason": "live"})
+        except OSError as exc:
+            if removed:
+                report["deleted"].setdefault(session.session_id, []).extend(removed)
+            report["errors"].append({"session_id": session.session_id,
+                                     "path": session.path, "error": str(exc)})
+        else:
+            report["deleted"].setdefault(session.session_id, []).extend(removed)
     return report
