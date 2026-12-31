@@ -12,7 +12,7 @@ disk, and slow the app down when it loads them.
 - **Keep the newest N runs per routine** (default 10), optionally only ones
   older than `--older-than 7d`.
 - **Never touches a run you replied in.** Each transcript is scanned for
-  messages a person actually typed (tool results, skill loads, and
+  messages a person actually typed or sent as an image or document (tool results, skill loads, and
   harness-injected entries don't count). Engaged runs stay unless you pass
   `--include-engaged`.
 - **Never touches ordinary sessions.** Only sessions whose kickoff message
@@ -43,6 +43,7 @@ pip install .
 
 ```bash
 routine-sweeper status          # paths, is the app running, counts
+python3 -m routine_sweeper status  # equivalent module invocation
 routine-sweeper scan            # list routine runs and their status
 routine-sweeper sweep           # print the deletion plan (changes nothing)
 routine-sweeper sweep --yes     # apply the plan
@@ -63,7 +64,21 @@ routine-sweeper sweep --whitelist "vip-*" --whitelist "nightly-report" --yes
 Machine-wide defaults live in `~/.claude/routine-sweeper.json`
 (`keep`, `older_than_days`, `include_engaged`, `live_window_minutes`,
 `whitelist`) — every CLI flag overrides them. `--json` gives
-machine-readable output for `scan` and `sweep`.
+machine-readable output for `scan` and `sweep`. Invalid JSON, unknown keys,
+and invalid configuration values cause an error rather than falling back to
+defaults. A missing config file uses the defaults; a missing Claude directory
+is an error.
+
+Each candidate is checked against the live registry again immediately before
+deletion. A newly live session is skipped and reported. For applied JSON
+sweeps, `deleted` maps session IDs to removed paths, `skipped` lists live
+sessions with their paths, and `errors` lists deletion failures. Duplicate
+session IDs have their removed paths combined. A desktop-app refusal in JSON
+mode returns a JSON document with an `error` field. Deletion can be partial
+when a filesystem error occurs; the tool continues with other sessions.
+
+Exit codes: `0` success, `1` deletion failure, `2` usage, configuration or
+path error, and `3` desktop app running refusal.
 
 ### Run it unattended
 
@@ -151,7 +166,7 @@ prompts.
 ## Development
 
 ```bash
-python3 -m unittest discover -s tests   # 17 tests, all fixture-based
+PYTHONPATH=src python3 -m unittest discover -s tests
 ```
 
 ## License
